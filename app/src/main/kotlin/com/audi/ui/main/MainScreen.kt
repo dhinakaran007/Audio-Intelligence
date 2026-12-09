@@ -1,0 +1,595 @@
+package com.audi.ui.main
+
+import android.Manifest
+import android.content.Intent
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation3.runtime.NavKey
+import com.audi.R
+import com.audi.data.DefaultAudioMonitorRepository
+import com.audi.model.AudioIntelligenceSnapshot
+import com.audi.model.AudioQuality
+import com.audi.model.AudioQualityTier
+import com.audi.model.AudioSourceType
+import com.audi.model.AudioTrackInfo
+import com.audi.model.OutputDeviceInfo
+import com.audi.model.OutputDeviceType
+import com.audi.model.TrackPlaybackState
+import com.audi.ui.theme.ComAudiTheme
+
+@Composable
+fun MainScreen(
+  onItemClick: (NavKey) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val context = LocalContext.current
+  val viewModel: MainScreenViewModel = viewModel {
+    MainScreenViewModel(DefaultAudioMonitorRepository(context))
+  }
+  val lifecycleOwner = LocalLifecycleOwner.current
+  DisposableEffect(lifecycleOwner) {
+    val observer = LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_RESUME) {
+        viewModel.refresh()
+      }
+    }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+  }
+
+  val bluetoothPermissionLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.RequestPermission(),
+  ) {
+    viewModel.refresh()
+  }
+
+  val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+  when (val state = uiState) {
+    MainScreenUiState.Loading -> {
+      Box(
+        modifier = modifier.fillMaxSize(),
+        contentAlignment = Alignment.Center,
+      ) {
+        CircularProgressIndicator()
+      }
+    }
+    is MainScreenUiState.Success -> {
+      MainScreen(
+        snapshot = state.snapshot,
+        onGrantNotificationAccess = {
+          context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+        },
+        onGrantBluetoothPermission = {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            bluetoothPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+          }
+        },
+        onRefresh = viewModel::refresh,
+        modifier = modifier,
+      )
+    }
+    is MainScreenUiState.Error -> {
+      Box(
+        modifier = modifier.fillMaxSize().padding(24.dp),
+        contentAlignment = Alignment.Center,
+      ) {
+        Text(
+          text = "Unable to capture audio details: ${state.throwable.message}",
+          style = MaterialTheme.typography.bodyLarge,
+          color = MaterialTheme.colorScheme.error,
+        )
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun MainScreen(
+  snapshot: AudioIntelligenceSnapshot,
+  onGrantNotificationAccess: () -> Unit = {},
+  onGrantBluetoothPermission: () -> Unit = {},
+  onRefresh: () -> Unit = {},
+  modifier: Modifier = Modifier,
+) {
+  Scaffold(
+    modifier = modifier.fillMaxSize(),
+    containerColor = MaterialTheme.colorScheme.surface,
+    topBar = {
+      TopAppBar(
+        title = {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Text(
+              text = stringResource(R.string.app_name),
+              style = MaterialTheme.typography.titleLarge,
+              fontWeight = FontWeight.SemiBold,
+            )
+            StatusChip(
+              label = if (snapshot.isPlaybackActive) "Live" else "Idle",
+              isHighlighted = snapshot.isPlaybackActive,
+            )
+          }
+        },
+        actions = {
+          TextButton(onClick = onRefresh) {
+            Text("Refresh")
+          }
+        },
+        colors = TopAppBarDefaults.topAppBarColors(
+          containerColor = MaterialTheme.colorScheme.surface,
+          titleContentColor = MaterialTheme.colorScheme.onSurface,
+        ),
+      )
+    },
+  ) { innerPadding ->
+    BoxWithConstraints(
+      modifier = Modifier
+        .padding(innerPadding)
+        .fillMaxSize(),
+      contentAlignment = Alignment.TopCenter,
+    ) {
+      val isWideLayout = maxWidth >= 600.dp
+      val needsNotification = !snapshot.hasNotificationListenerAccess
+      val needsBluetooth = !snapshot.hasBluetoothConnectPermission &&
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+
+      Column(
+        modifier = Modifier
+          .widthIn(max = 1040.dp)
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState())
+          .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+      ) {
+        if (needsNotification || needsBluetooth) {
+          PermissionsBanner(
+            needsNotification = needsNotification,
+            needsBluetooth = needsBluetooth,
+            onGrantNotificationAccess = onGrantNotificationAccess,
+            onGrantBluetoothPermission = onGrantBluetoothPermission,
+          )
+        }
+
+        if (isWideLayout) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            verticalAlignment = Alignment.Top,
+          ) {
+            Column(
+              modifier = Modifier.weight(1f),
+              verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+              ActiveTrackCard(track = snapshot.activeTrack)
+              AudioQualityCard(
+                quality = snapshot.audioQuality,
+                isPlaybackActive = snapshot.isPlaybackActive,
+              )
+            }
+            Column(
+              modifier = Modifier.weight(1f),
+              verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+              ActiveOutputDeviceCard(device = snapshot.activeOutputDevice)
+              ConnectedDevicesCard(devices = snapshot.availableOutputDevices)
+            }
+          }
+        } else {
+          ActiveTrackCard(track = snapshot.activeTrack)
+          AudioQualityCard(
+            quality = snapshot.audioQuality,
+            isPlaybackActive = snapshot.isPlaybackActive,
+          )
+          ActiveOutputDeviceCard(device = snapshot.activeOutputDevice)
+          ConnectedDevicesCard(devices = snapshot.availableOutputDevices)
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PermissionsBanner(
+  needsNotification: Boolean,
+  needsBluetooth: Boolean,
+  onGrantNotificationAccess: () -> Unit,
+  onGrantBluetoothPermission: () -> Unit,
+) {
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    shape = RoundedCornerShape(16.dp),
+    color = MaterialTheme.colorScheme.secondaryContainer,
+  ) {
+    Column(
+      modifier = Modifier.padding(16.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Text(
+        text = "Permissions needed",
+        style = MaterialTheme.typography.titleSmall,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.onSecondaryContainer,
+      )
+      Text(
+        text = "Grant access to read active track metadata and Bluetooth codec details.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSecondaryContainer,
+      )
+      FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        if (needsNotification) {
+          Button(onClick = onGrantNotificationAccess) {
+            Text("Enable Track Access")
+          }
+        }
+        if (needsBluetooth) {
+          Button(onClick = onGrantBluetoothPermission) {
+            Text("Allow Bluetooth")
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun ActiveTrackCard(track: AudioTrackInfo?) {
+  SectionCard(
+    title = "Now Playing",
+    badge = track?.playbackState?.label,
+    badgeHighlighted = track?.playbackState == TrackPlaybackState.PLAYING,
+  ) {
+    if (track == null) {
+      Text(
+        text = "No active media session detected",
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+    } else {
+      Text(
+        text = track.title,
+        style = MaterialTheme.typography.titleMedium,
+        fontWeight = FontWeight.SemiBold,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+      )
+      Text(
+        text = listOfNotNull(track.artist, track.album).joinToString(" • "),
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+      )
+      HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+      DetailRow("Source App", track.sourceAppName)
+      DetailRow("Source Type", track.sourceType.label)
+      DetailRow(
+        "App Bitrate",
+        track.trackBitrateKbps?.let { "$it kbps" } ?: "Estimated from stream/device",
+      )
+    }
+  }
+}
+
+@Composable
+private fun AudioQualityCard(
+  quality: AudioQuality,
+  isPlaybackActive: Boolean,
+) {
+  SectionCard(
+    title = "Audio Quality",
+    badge = quality.tier.label,
+    badgeHighlighted = quality.tier == AudioQualityTier.HI_RES_LOSSLESS ||
+      quality.tier == AudioQualityTier.CD_LOSSLESS,
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.Bottom,
+    ) {
+      Column {
+        Text(
+          text = quality.bitrateKbps?.let { "$it kbps" } ?: "—",
+          style = MaterialTheme.typography.headlineSmall,
+          fontWeight = FontWeight.SemiBold,
+        )
+        Text(
+          text = if (isPlaybackActive) "Effective bitrate" else "Output baseline",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+      quality.encodingLabel?.let {
+        StatusChip(label = it, isHighlighted = false)
+      }
+    }
+    HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+    DetailRow("Sample Rate", quality.sampleRateHz?.let { "$it Hz" } ?: "—")
+    DetailRow("Bit Depth", quality.bitDepth?.let { "$it-bit" } ?: "—")
+    DetailRow("Channels", quality.channelCount?.let { if (it == 2) "Stereo (2)" else "$it" } ?: "—")
+  }
+}
+
+@Composable
+private fun ActiveOutputDeviceCard(device: OutputDeviceInfo?) {
+  SectionCard(
+    title = "Output Device",
+    badge = device?.type?.label,
+    badgeHighlighted = device != null,
+  ) {
+    if (device == null) {
+      Text(
+        text = "No output device detected",
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+    } else {
+      Text(
+        text = device.name,
+        style = MaterialTheme.typography.titleMedium,
+        fontWeight = FontWeight.SemiBold,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+      HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+      DetailRow("Device Type", device.type.label)
+      DetailRow(
+        "Streaming Bitrate",
+        device.streamingBitrateKbps?.let { "$it kbps" } ?: "Unavailable",
+      )
+      device.bluetoothCodec?.let { DetailRow("Bluetooth Codec", it) }
+      DetailRow(
+        "Supported Rates",
+        device.sampleRatesHz.takeIf { it.isNotEmpty() }?.joinToString { "${it / 1000.0} kHz" }
+          ?: "System default",
+      )
+      DetailRow(
+        "Encodings",
+        device.encodings.takeIf { it.isNotEmpty() }?.joinToString() ?: "System default",
+      )
+    }
+  }
+}
+
+@Composable
+private fun ConnectedDevicesCard(devices: List<OutputDeviceInfo>) {
+  SectionCard(title = "Connected Outputs (${devices.size})") {
+    if (devices.isEmpty()) {
+      Text(
+        text = "No output devices detected",
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+    } else {
+      devices.forEachIndexed { index, device ->
+        Row(
+          modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+            Text(
+              text = device.name,
+              style = MaterialTheme.typography.bodyMedium,
+              fontWeight = if (device.isActive) FontWeight.SemiBold else FontWeight.Normal,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+              text = buildString {
+                append(device.type.label)
+                device.streamingBitrateKbps?.let { append(" • $it kbps") }
+              },
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+          if (device.isActive) {
+            StatusChip(label = "Active", isHighlighted = true)
+          }
+        }
+        if (index < devices.lastIndex) {
+          HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun SectionCard(
+  title: String,
+  badge: String? = null,
+  badgeHighlighted: Boolean = false,
+  content: @Composable () -> Unit,
+) {
+  OutlinedCard(
+    modifier = Modifier.fillMaxWidth(),
+    shape = RoundedCornerShape(16.dp),
+  ) {
+    Column(
+      modifier = Modifier.padding(16.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          text = title,
+          style = MaterialTheme.typography.labelLarge,
+          color = MaterialTheme.colorScheme.primary,
+          fontWeight = FontWeight.SemiBold,
+        )
+        badge?.let {
+          StatusChip(label = it, isHighlighted = badgeHighlighted)
+        }
+      }
+      content()
+    }
+  }
+}
+
+@Composable
+private fun StatusChip(
+  label: String,
+  isHighlighted: Boolean,
+) {
+  Surface(
+    shape = RoundedCornerShape(999.dp),
+    color = if (isHighlighted) {
+      MaterialTheme.colorScheme.primaryContainer
+    } else {
+      MaterialTheme.colorScheme.surfaceVariant
+    },
+  ) {
+    Text(
+      text = label,
+      modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+      style = MaterialTheme.typography.labelSmall,
+      color = if (isHighlighted) {
+        MaterialTheme.colorScheme.onPrimaryContainer
+      } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+      },
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+    )
+  }
+}
+
+@Composable
+private fun DetailRow(label: String, value: String) {
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    horizontalArrangement = Arrangement.SpaceBetween,
+    verticalAlignment = Alignment.Top,
+  ) {
+    Text(
+      text = label,
+      modifier = Modifier.padding(end = 12.dp),
+      style = MaterialTheme.typography.bodyMedium,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Text(
+      text = value,
+      modifier = Modifier.weight(1f),
+      style = MaterialTheme.typography.bodyMedium,
+      textAlign = androidx.compose.ui.text.style.TextAlign.End,
+      maxLines = 2,
+      overflow = TextOverflow.Ellipsis,
+    )
+  }
+}
+
+@Preview(showBackground = true, showSystemUi = true)
+@Composable
+fun MainScreenPreview() {
+  ComAudiTheme {
+    MainScreen(
+      snapshot = AudioIntelligenceSnapshot(
+        activeTrack = AudioTrackInfo(
+          title = "Time",
+          artist = "Pink Floyd",
+          album = "The Dark Side of the Moon",
+          sourcePackage = "com.google.android.apps.youtube.music",
+          sourceAppName = "YouTube Music",
+          sourceType = AudioSourceType.STREAMING,
+          playbackState = TrackPlaybackState.PLAYING,
+        ),
+        activeOutputDevice = OutputDeviceInfo(
+          id = 1,
+          name = "WH-1000XM5",
+          type = OutputDeviceType.BLUETOOTH,
+          isActive = true,
+          streamingBitrateKbps = 990,
+          bluetoothCodec = "LDAC",
+        ),
+        availableOutputDevices = listOf(
+          OutputDeviceInfo(
+            id = 1,
+            name = "WH-1000XM5",
+            type = OutputDeviceType.BLUETOOTH,
+            isActive = true,
+            streamingBitrateKbps = 990,
+          ),
+          OutputDeviceInfo(
+            id = 2,
+            name = "Built-in Speaker",
+            type = OutputDeviceType.SPEAKER,
+            isActive = false,
+            streamingBitrateKbps = 1411,
+          ),
+        ),
+        audioQuality = AudioQuality(
+          tier = AudioQualityTier.HIGH,
+          sampleRateHz = 48_000,
+          bitDepth = 16,
+          channelCount = 2,
+          bitrateKbps = 256,
+          encodingLabel = "LDAC",
+        ),
+        isPlaybackActive = true,
+        hasNotificationListenerAccess = true,
+        hasBluetoothConnectPermission = true,
+      ),
+    )
+  }
+}

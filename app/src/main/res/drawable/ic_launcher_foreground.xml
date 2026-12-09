@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Headband -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M31,56 C31,39 41,28 54,28 C67,28 77,39 77,56"
+        android:strokeWidth="5.5"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
+    <!-- Left earcup -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M27,52 L34,52 A3,3 0 0,1 37,55 L37,71 A3,3 0 0,1 34,74 L27,74 A5,5 0 0,1 22,69 L22,57 A5,5 0 0,1 27,52 Z" />
+    <!-- Right earcup -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M74,52 L81,52 A5,5 0 0,1 86,57 L86,69 A5,5 0 0,1 81,74 L74,74 A3,3 0 0,1 71,71 L71,55 A3,3 0 0,1 74,52 Z" />
+    <!-- Subtle inner sound wave accent -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M46,63 L50,55 L54,68 L58,51 L62,63"
+        android:strokeWidth="3.2"
+        android:strokeColor="#87CFF9"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>
