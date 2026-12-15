@@ -16,7 +16,7 @@ import com.audi.model.OutputDeviceType
  */
 object AudioQualityCalculator {
 
-  private const val DEFAULT_SAMPLE_RATE_HZ = 44_100
+  private const val DEFAULT_SAMPLE_RATE_HZ = 48_000
   private const val DEFAULT_BIT_DEPTH = 16
   private const val DEFAULT_CHANNEL_COUNT = 2
 
@@ -41,7 +41,8 @@ object AudioQualityCalculator {
   )
 
   /**
-   * Computes an [AudioQuality] summary from the active [OutputDeviceInfo] and optional [AudioTrackInfo].
+   * Computes an [AudioQuality] summary representing the final audio quality reaching
+   * the listener's ears from the active [OutputDeviceInfo] and optional [AudioTrackInfo].
    */
   fun calculate(
     outputDevice: OutputDeviceInfo?,
@@ -51,25 +52,33 @@ object AudioQualityCalculator {
       return AudioQuality()
     }
 
-    val sampleRateHz = outputDevice?.maxSampleRateHz ?: DEFAULT_SAMPLE_RATE_HZ
+    val sampleRateHz = outputDevice?.activeSampleRateHz
+      ?: outputDevice?.maxSampleRateHz
+      ?: DEFAULT_SAMPLE_RATE_HZ
     val bitDepth = outputDevice?.bitDepth ?: DEFAULT_BIT_DEPTH
     val channelCount = outputDevice?.channelCounts?.maxOrNull()?.coerceAtMost(2) ?: DEFAULT_CHANNEL_COUNT
     val encodingLabel = outputDevice?.bluetoothCodec ?: outputDevice?.encodings?.firstOrNull()
 
-    val streamBitrateKbps = activeTrack?.trackBitrateKbps
+    val sourceBitrateKbps = activeTrack?.trackBitrateKbps
       ?: activeTrack?.sourcePackage?.let { STREAMING_APP_BITRATE_KBPS[it] }
 
-    val deviceBitrateKbps = outputDevice?.streamingBitrateKbps
-      ?: estimatePcmBitrateKbps(DEFAULT_SAMPLE_RATE_HZ, DEFAULT_BIT_DEPTH, channelCount)
+    val outputBitrateKbps = outputDevice?.streamingBitrateKbps
+      ?: estimatePcmBitrateKbps(sampleRateHz, bitDepth, channelCount)
 
     val effectiveBitrateKbps = when {
-      streamBitrateKbps != null && outputDevice?.type == OutputDeviceType.BLUETOOTH && deviceBitrateKbps > 0 ->
-        minOf(streamBitrateKbps, deviceBitrateKbps)
-      streamBitrateKbps != null ->
-        streamBitrateKbps
+      sourceBitrateKbps != null && outputBitrateKbps > 0 ->
+        minOf(sourceBitrateKbps, outputBitrateKbps)
+      sourceBitrateKbps != null ->
+        sourceBitrateKbps
       else ->
-        deviceBitrateKbps
+        outputBitrateKbps
     }
+
+    val bottleneckLabel = buildBottleneckLabel(
+      sourceBitrateKbps = sourceBitrateKbps,
+      outputBitrateKbps = outputBitrateKbps,
+      outputDevice = outputDevice,
+    )
 
     val tier = classifyTierByBitrate(effectiveBitrateKbps)
 
@@ -79,8 +88,31 @@ object AudioQualityCalculator {
       bitDepth = bitDepth,
       channelCount = channelCount,
       bitrateKbps = effectiveBitrateKbps,
+      sourceBitrateKbps = sourceBitrateKbps,
+      outputBitrateKbps = outputBitrateKbps,
       encodingLabel = encodingLabel,
+      bottleneckLabel = bottleneckLabel,
     )
+  }
+
+  private fun buildBottleneckLabel(
+    sourceBitrateKbps: Int?,
+    outputBitrateKbps: Int,
+    outputDevice: OutputDeviceInfo?,
+  ): String? {
+    if (sourceBitrateKbps == null || outputDevice == null) return null
+    return when {
+      outputDevice.type == OutputDeviceType.BLUETOOTH && outputBitrateKbps < sourceBitrateKbps -> {
+        val codec = outputDevice.bluetoothCodec ?: "Bluetooth"
+        "Limited by $codec ($outputBitrateKbps kbps)"
+      }
+      outputBitrateKbps < sourceBitrateKbps ->
+        "Limited by ${outputDevice.name} ($outputBitrateKbps kbps)"
+      sourceBitrateKbps < outputBitrateKbps ->
+        "Limited by source stream ($sourceBitrateKbps kbps)"
+      else ->
+        "Full stream preserved ($sourceBitrateKbps kbps)"
+    }
   }
 
   /**

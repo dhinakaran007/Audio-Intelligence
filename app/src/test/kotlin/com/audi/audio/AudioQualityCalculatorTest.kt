@@ -22,16 +22,18 @@ class AudioQualityCalculatorTest {
   }
 
   @Test
-  fun calculate_hiResWiredHeadphones_noTrack_returnsHiResLossless() {
+  fun calculate_hiResUsbDac_noTrack_returnsHiResLossless() {
     val device = OutputDeviceInfo(
       id = 1,
       name = "USB-C DAC",
-      type = OutputDeviceType.WIRED_HEADPHONES,
+      type = OutputDeviceType.USB_AUDIO,
       isActive = true,
       maxSampleRateHz = 96_000,
+      activeSampleRateHz = 96_000,
       bitDepth = 24,
       channelCounts = listOf(2),
       streamingBitrateKbps = 4608,
+      qualityTier = AudioQualityTier.HI_RES_LOSSLESS,
       encodings = listOf("PCM 24-bit"),
     )
 
@@ -39,18 +41,21 @@ class AudioQualityCalculatorTest {
 
     assertEquals(AudioQualityTier.HI_RES_LOSSLESS, quality.tier)
     assertEquals(4608, quality.bitrateKbps)
+    assertEquals(4608, quality.outputBitrateKbps)
   }
 
   @Test
-  fun calculate_ytMusicPremium_returnsHighQuality256kbps() {
+  fun calculate_ytMusicPremium_onSpeaker_limitedBySource256kbps() {
     val device = OutputDeviceInfo(
       id = 1,
       name = "Built-in Speaker",
       type = OutputDeviceType.SPEAKER,
       isActive = true,
       maxSampleRateHz = 192_000,
-      bitDepth = 32,
-      streamingBitrateKbps = 12288,
+      activeSampleRateHz = 48_000,
+      bitDepth = 16,
+      streamingBitrateKbps = 1536,
+      qualityTier = AudioQualityTier.HI_RES_LOSSLESS,
     )
     val track = AudioTrackInfo(
       title = "Track",
@@ -66,6 +71,10 @@ class AudioQualityCalculatorTest {
 
     assertEquals(AudioQualityTier.HIGH, quality.tier)
     assertEquals(256, quality.bitrateKbps)
+    assertEquals(256, quality.sourceBitrateKbps)
+    assertEquals(1536, quality.outputBitrateKbps)
+    assertEquals(48_000, quality.sampleRateHz)
+    assertEquals("Limited by source stream (256 kbps)", quality.bottleneckLabel)
   }
 
   @Test
@@ -76,8 +85,10 @@ class AudioQualityCalculatorTest {
       type = OutputDeviceType.WIRED_HEADPHONES,
       isActive = true,
       maxSampleRateHz = 48_000,
-      bitDepth = 24,
-      streamingBitrateKbps = 2304,
+      activeSampleRateHz = 48_000,
+      bitDepth = 16,
+      streamingBitrateKbps = 1536,
+      qualityTier = AudioQualityTier.HI_RES_LOSSLESS,
     )
     val track = AudioTrackInfo(
       title = "Track",
@@ -93,18 +104,22 @@ class AudioQualityCalculatorTest {
 
     assertEquals(AudioQualityTier.CD_LOSSLESS, quality.tier)
     assertEquals(850, quality.bitrateKbps)
+    assertEquals(850, quality.sourceBitrateKbps)
+    assertEquals(1536, quality.outputBitrateKbps)
   }
 
   @Test
-  fun calculate_amazonMusicHd_onBluetoothAac_cappedToHighQuality256kbps() {
+  fun calculate_amazonMusicHd_onBluetoothAac_cappedByBluetoothTo256kbps() {
     val device = OutputDeviceInfo(
       id = 3,
       name = "Earbuds",
       type = OutputDeviceType.BLUETOOTH,
       isActive = true,
       maxSampleRateHz = 48_000,
+      activeSampleRateHz = 48_000,
       bitDepth = 16,
       streamingBitrateKbps = 256,
+      qualityTier = AudioQualityTier.HIGH,
       bluetoothCodec = "AAC",
     )
     val track = AudioTrackInfo(
@@ -121,6 +136,9 @@ class AudioQualityCalculatorTest {
 
     assertEquals(AudioQualityTier.HIGH, quality.tier)
     assertEquals(256, quality.bitrateKbps)
+    assertEquals(850, quality.sourceBitrateKbps)
+    assertEquals(256, quality.outputBitrateKbps)
     assertEquals("AAC", quality.encodingLabel)
+    assertEquals("Limited by AAC (256 kbps)", quality.bottleneckLabel)
   }
 }

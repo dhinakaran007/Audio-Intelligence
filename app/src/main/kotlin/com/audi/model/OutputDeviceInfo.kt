@@ -23,7 +23,10 @@ data class OutputDeviceInfo(
   val channelCounts: List<Int> = emptyList(),
   val encodings: List<String> = emptyList(),
   val maxSampleRateHz: Int? = null,
+  val activeSampleRateHz: Int? = null,
   val bitDepth: Int? = null,
   val streamingBitrateKbps: Int? = null,
+  val qualityTier: AudioQualityTier = AudioQualityTier.UNKNOWN,
   val bluetoothCodec: String? = null,
+  val isEstimatedBitrate: Boolean = true,
 )

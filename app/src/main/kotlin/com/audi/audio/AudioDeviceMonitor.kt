@@ -7,8 +7,12 @@ import android.bluetooth.BluetoothCodecConfig
 import android.bluetooth.BluetoothCodecStatus
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
@@ -25,8 +29,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Monitors connected audio output devices, active playback routing, and Bluetooth A2DP codec
- * details via [AudioManager] and [BluetoothA2dp].
+ * Monitors connected audio output devices, active media playback routing, and Bluetooth A2DP
+ * codec/bitrate details via [AudioManager] and [BluetoothA2dp].
  */
 class AudioDeviceMonitor(context: Context) {
 
@@ -48,8 +52,12 @@ class AudioDeviceMonitor(context: Context) {
 
   private var routedDeviceId: Int? = null
   private var bluetoothA2dpProxy: BluetoothA2dp? = null
+  private var cachedBluetoothDeviceName: String? = null
   private var cachedBluetoothCodecName: String? = null
   private var cachedBluetoothBitrateKbps: Int? = null
+  private var cachedBluetoothSampleRateHz: Int? = null
+  private var cachedBluetoothBitDepth: Int? = null
+  private var isBluetoothBitrateExact: Boolean = false
   private var isStarted = false
 
   private val audioDeviceCallback = object : AudioDeviceCallback() {
@@ -72,6 +80,15 @@ class AudioDeviceMonitor(context: Context) {
     null
   }
 
+  private val bluetoothReceiver = object : BroadcastReceiver() {
+    override fun onReceive(context: Context?, intent: Intent?) {
+      when (intent?.action) {
+        BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED,
+        BluetoothA2dp.ACTION_PLAYING_STATE_CHANGED -> refresh()
+      }
+    }
+  }
+
   private val bluetoothProfileListener = object : BluetoothProfile.ServiceListener {
     override fun onServiceConnected(profile: Int, proxy: BluetoothProfile?) {
       if (profile == BluetoothProfile.A2DP && proxy is BluetoothA2dp) {
@@ -84,8 +101,7 @@ class AudioDeviceMonitor(context: Context) {
     override fun onServiceDisconnected(profile: Int) {
       if (profile == BluetoothProfile.A2DP) {
         bluetoothA2dpProxy = null
-        cachedBluetoothCodecName = null
-        cachedBluetoothBitrateKbps = null
+        clearCachedBluetoothInfo()
         refreshDevicesSnapshot()
       }
     }
@@ -101,6 +117,16 @@ class AudioDeviceMonitor(context: Context) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && playbackCallback != null) {
       audioManager.registerAudioPlaybackCallback(playbackCallback, mainHandler)
     }
+    val btFilter = IntentFilter().apply {
+      addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+      addAction(BluetoothA2dp.ACTION_PLAYING_STATE_CHANGED)
+    }
+    ContextCompat.registerReceiver(
+      appContext,
+      bluetoothReceiver,
+      btFilter,
+      ContextCompat.RECEIVER_NOT_EXPORTED,
+    )
     bindBluetoothA2dpProxy()
     refresh()
   }
@@ -112,6 +138,7 @@ class AudioDeviceMonitor(context: Context) {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && playbackCallback != null) {
       audioManager.unregisterAudioPlaybackCallback(playbackCallback)
     }
+    runCatching { appContext.unregisterReceiver(bluetoothReceiver) }
     unbindBluetoothA2dpProxy()
   }
 
@@ -126,22 +153,48 @@ class AudioDeviceMonitor(context: Context) {
       updateFromPlaybackConfigs(audioManager.activePlaybackConfigurations)
     } else {
       _isPlaybackActive.value = audioManager.isMusicActive
+      routedDeviceId = null
       refreshDevicesSnapshot()
     }
   }
 
   private fun updateFromPlaybackConfigs(configs: List<AudioPlaybackConfiguration>) {
-    val activeConfigs = configs
-    _isPlaybackActive.value = activeConfigs.isNotEmpty() || audioManager.isMusicActive
+    val mediaConfigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      configs.filter { it.audioAttributes.usage == AudioAttributes.USAGE_MEDIA }
+    } else {
+      configs
+    }
+    _isPlaybackActive.value = mediaConfigs.isNotEmpty() || audioManager.isMusicActive
 
+    routedDeviceId = resolveRoutedMediaDeviceId(mediaConfigs)
+    refreshDevicesSnapshot()
+  }
+
+  private fun resolveRoutedMediaDeviceId(mediaConfigs: List<AudioPlaybackConfiguration>): Int? {
+    // API 33+: directly ask AudioManager which output device handles USAGE_MEDIA
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      val mediaAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+        .build()
+      val routed = runCatching {
+        audioManager.getAudioDevicesForAttributes(mediaAttributes)
+      }.getOrNull().orEmpty()
+      val preferred = routed.firstOrNull { isUserRelevantOutput(it.type) } ?: routed.firstOrNull()
+      if (preferred != null) return preferred.id
+    }
+
+    // API 28-32: read audioDeviceInfo from active USAGE_MEDIA playback configurations
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-      routedDeviceId = activeConfigs
+      @Suppress("DEPRECATION")
+      val fromConfig = mediaConfigs
         .asSequence()
         .mapNotNull { runCatching { it.audioDeviceInfo }.getOrNull() }
-        .firstOrNull()
-        ?.id
+        .firstOrNull { isUserRelevantOutput(it.type) }
+      if (fromConfig != null) return fromConfig.id
     }
-    refreshDevicesSnapshot()
+
+    return null
   }
 
   private fun refreshDevicesSnapshot() {
@@ -149,8 +202,19 @@ class AudioDeviceMonitor(context: Context) {
     val filteredDevices = rawDevices.filter { isUserRelevantOutput(it.type) }
     val candidates = filteredDevices.ifEmpty { rawDevices }
 
-    val preferredActiveId = routedDeviceId ?: selectPrimaryDeviceId(candidates)
-    val mapped = candidates.map { device ->
+    // Exclude SCO voice-call endpoints when A2DP media endpoint is present
+    val hasA2dp = candidates.any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
+    val displayCandidates = if (hasA2dp) {
+      candidates.filterNot { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+    } else {
+      candidates
+    }
+
+    val preferredActiveId = routedDeviceId?.takeIf { id ->
+      displayCandidates.any { it.id == id }
+    } ?: selectPrimaryDeviceId(displayCandidates)
+
+    val mapped = displayCandidates.map { device ->
       mapDevice(device, isActive = device.id == preferredActiveId)
     }
 
@@ -159,15 +223,22 @@ class AudioDeviceMonitor(context: Context) {
   }
 
   private fun selectPrimaryDeviceId(devices: List<AudioDeviceInfo>): Int? {
-    val priorityOrder = listOf(
-      OutputDeviceType.BLUETOOTH,
-      OutputDeviceType.USB_AUDIO,
-      OutputDeviceType.WIRED_HEADPHONES,
-      OutputDeviceType.SPEAKER,
-      OutputDeviceType.OTHER,
+    val typePriority = listOf(
+      AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+      AudioDeviceInfo.TYPE_BLE_HEADSET,
+      AudioDeviceInfo.TYPE_BLE_SPEAKER,
+      AudioDeviceInfo.TYPE_USB_HEADSET,
+      AudioDeviceInfo.TYPE_USB_DEVICE,
+      AudioDeviceInfo.TYPE_WIRED_HEADSET,
+      AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+      AudioDeviceInfo.TYPE_LINE_DIGITAL,
+      AudioDeviceInfo.TYPE_LINE_ANALOG,
+      AudioDeviceInfo.TYPE_HDMI,
+      AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+      AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
     )
-    for (type in priorityOrder) {
-      val match = devices.firstOrNull { mapDeviceType(it.type) == type }
+    for (rawType in typePriority) {
+      val match = devices.firstOrNull { it.type == rawType }
       if (match != null) return match.id
     }
     return devices.firstOrNull()?.id
@@ -175,28 +246,64 @@ class AudioDeviceMonitor(context: Context) {
 
   private fun mapDevice(device: AudioDeviceInfo, isActive: Boolean): OutputDeviceInfo {
     val deviceType = mapDeviceType(device.type)
-    val name = device.productName?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-      ?: deviceType.label
+    val rawName = device.productName?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+    val name = when {
+      deviceType == OutputDeviceType.BLUETOOTH && !cachedBluetoothDeviceName.isNullOrBlank() ->
+        cachedBluetoothDeviceName!!
+      rawName != null -> rawName
+      else -> deviceType.label
+    }
+
     val sampleRates = device.sampleRates.sorted()
     val channelCounts = device.channelCounts.sorted()
     val encodingLabels = device.encodings.map(::mapEncodingName).distinct()
-    val bitDepth = inferBitDepth(device.encodings)
-    val maxSampleRate = sampleRates.maxOrNull()
+    val hardwareMaxBitDepth = inferHardwareBitDepth(device.encodings)
+    val hardwareMaxSampleRate = sampleRates.maxOrNull()
     val channels = channelCounts.maxOrNull()?.coerceAtMost(2) ?: 2
 
-    val btCodec = if (deviceType == OutputDeviceType.BLUETOOTH) cachedBluetoothCodecName else null
-    val streamingBitrate = when {
-      deviceType == OutputDeviceType.BLUETOOTH && cachedBluetoothBitrateKbps != null ->
-        cachedBluetoothBitrateKbps
-      deviceType == OutputDeviceType.BLUETOOTH ->
-        estimateBluetoothBitrateKbps(btCodec)
-      else ->
-        AudioQualityCalculator.estimatePcmBitrateKbps(
-          sampleRateHz = maxSampleRate ?: 48_000,
-          bitDepth = bitDepth,
-          channelCount = channels,
-        )
+    val btCodec: String?
+    val activeSampleRate: Int
+    val activeBitDepth: Int
+    val streamingBitrate: Int
+    val isEstimated: Boolean
+
+    if (deviceType == OutputDeviceType.BLUETOOTH) {
+      btCodec = cachedBluetoothCodecName ?: inferBluetoothCodecFromDevice(device)
+      activeSampleRate = cachedBluetoothSampleRateHz
+        ?: sampleRates.firstOrNull { it == 48_000 || it == 44_100 }
+        ?: hardwareMaxSampleRate
+        ?: 44_100
+      activeBitDepth = cachedBluetoothBitDepth ?: 16
+      streamingBitrate = cachedBluetoothBitrateKbps ?: estimateBluetoothBitrateKbps(btCodec) ?: 328
+      isEstimated = !isBluetoothBitrateExact
+    } else if (deviceType == OutputDeviceType.USB_AUDIO) {
+      btCodec = null
+      activeSampleRate = hardwareMaxSampleRate ?: 48_000
+      activeBitDepth = hardwareMaxBitDepth
+      streamingBitrate = AudioQualityCalculator.estimatePcmBitrateKbps(
+        sampleRateHz = activeSampleRate,
+        bitDepth = activeBitDepth,
+        channelCount = channels,
+      )
+      isEstimated = false
+    } else {
+      // Built-in speaker & 3.5mm wired headphones run through Android's standard 48 kHz / 16-bit mixer
+      btCodec = null
+      activeSampleRate = when {
+        sampleRates.contains(48_000) -> 48_000
+        sampleRates.contains(44_100) -> 44_100
+        else -> hardwareMaxSampleRate ?: 48_000
+      }
+      activeBitDepth = 16
+      streamingBitrate = AudioQualityCalculator.estimatePcmBitrateKbps(
+        sampleRateHz = activeSampleRate,
+        bitDepth = activeBitDepth,
+        channelCount = channels,
+      )
+      isEstimated = false
     }
+
+    val qualityTier = AudioQualityCalculator.classifyTierByBitrate(streamingBitrate)
 
     return OutputDeviceInfo(
       id = device.id,
@@ -206,11 +313,29 @@ class AudioDeviceMonitor(context: Context) {
       sampleRatesHz = sampleRates,
       channelCounts = channelCounts,
       encodings = encodingLabels,
-      maxSampleRateHz = maxSampleRate,
-      bitDepth = bitDepth,
+      maxSampleRateHz = hardwareMaxSampleRate,
+      activeSampleRateHz = activeSampleRate,
+      bitDepth = activeBitDepth,
       streamingBitrateKbps = streamingBitrate,
+      qualityTier = qualityTier,
       bluetoothCodec = btCodec,
+      isEstimatedBitrate = isEstimated,
     )
+  }
+
+  private fun inferBluetoothCodecFromDevice(device: AudioDeviceInfo): String {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+      (device.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+        device.type == AudioDeviceInfo.TYPE_BLE_SPEAKER)
+    ) {
+      return "LC3"
+    }
+    return when {
+      device.encodings.contains(AudioFormat.ENCODING_AAC_LC) -> "AAC"
+      device.encodings.contains(AudioFormat.ENCODING_OPUS) -> "OPUS"
+      device.encodings.contains(AudioFormat.ENCODING_MP3) -> "MP3"
+      else -> "SBC"
+    }
   }
 
   private fun isUserRelevantOutput(type: Int): Boolean = when (type) {
@@ -251,7 +376,7 @@ class AudioDeviceMonitor(context: Context) {
     else -> OutputDeviceType.OTHER
   }
 
-  private fun inferBitDepth(encodings: IntArray): Int = when {
+  private fun inferHardwareBitDepth(encodings: IntArray): Int = when {
     encodings.contains(AudioFormat.ENCODING_PCM_FLOAT) -> 32
     Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
       encodings.contains(AudioFormat.ENCODING_PCM_32BIT) -> 32
@@ -312,22 +437,34 @@ class AudioDeviceMonitor(context: Context) {
     bluetoothA2dpProxy = null
   }
 
+  private fun clearCachedBluetoothInfo() {
+    cachedBluetoothDeviceName = null
+    cachedBluetoothCodecName = null
+    cachedBluetoothBitrateKbps = null
+    cachedBluetoothSampleRateHz = null
+    cachedBluetoothBitDepth = null
+    isBluetoothBitrateExact = false
+  }
+
   @SuppressLint("MissingPermission", "PrivateApi")
   private fun updateBluetoothCodecInfo() {
     val proxy = bluetoothA2dpProxy
     if (proxy == null || !hasBluetoothConnectPermission()) {
-      cachedBluetoothCodecName = null
-      cachedBluetoothBitrateKbps = null
+      clearCachedBluetoothInfo()
       return
     }
 
     runCatching {
       val connectedDevice = proxy.connectedDevices.firstOrNull()
       if (connectedDevice == null) {
-        cachedBluetoothCodecName = null
-        cachedBluetoothBitrateKbps = null
+        clearCachedBluetoothInfo()
         return
       }
+
+      cachedBluetoothDeviceName = runCatching { connectedDevice.name }
+        .getOrNull()
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
 
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
         val getCodecStatus = BluetoothA2dp::class.java.getMethod(
@@ -337,9 +474,14 @@ class AudioDeviceMonitor(context: Context) {
         val status = getCodecStatus.invoke(proxy, connectedDevice) as? BluetoothCodecStatus
         val config: BluetoothCodecConfig? = status?.codecConfig
         if (config != null) {
+          @Suppress("DEPRECATION")
           val codecName = mapBluetoothCodecType(config.codecType)
           cachedBluetoothCodecName = codecName
-          cachedBluetoothBitrateKbps = estimateBluetoothBitrateKbps(codecName)
+          cachedBluetoothSampleRateHz = mapBluetoothSampleRate(config.sampleRate)
+          cachedBluetoothBitDepth = mapBluetoothBitDepth(config.bitsPerSample)
+          val ldacBitrate = if (codecName == "LDAC") mapLdacBitrate(config.codecSpecific1) else null
+          cachedBluetoothBitrateKbps = ldacBitrate ?: estimateBluetoothBitrateKbps(codecName)
+          isBluetoothBitrateExact = ldacBitrate != null
           return
         }
       }
@@ -355,12 +497,39 @@ class AudioDeviceMonitor(context: Context) {
     else -> "Bluetooth Codec($codecType)"
   }
 
+  private fun mapBluetoothSampleRate(sampleRateFlag: Int): Int? = when (sampleRateFlag) {
+    BluetoothCodecConfig.SAMPLE_RATE_44100 -> 44_100
+    BluetoothCodecConfig.SAMPLE_RATE_48000 -> 48_000
+    BluetoothCodecConfig.SAMPLE_RATE_88200 -> 88_200
+    BluetoothCodecConfig.SAMPLE_RATE_96000 -> 96_000
+    BluetoothCodecConfig.SAMPLE_RATE_176400 -> 176_400
+    BluetoothCodecConfig.SAMPLE_RATE_192000 -> 192_000
+    else -> null
+  }
+
+  private fun mapBluetoothBitDepth(bitsFlag: Int): Int? = when (bitsFlag) {
+    BluetoothCodecConfig.BITS_PER_SAMPLE_16 -> 16
+    BluetoothCodecConfig.BITS_PER_SAMPLE_24 -> 24
+    BluetoothCodecConfig.BITS_PER_SAMPLE_32 -> 32
+    else -> null
+  }
+
+  private fun mapLdacBitrate(codecSpecific1: Long): Int? = when ((codecSpecific1 and 0xFFL).toInt()) {
+    1000 -> 990
+    1001 -> 660
+    1002 -> 330
+    else -> null
+  }
+
   private fun estimateBluetoothBitrateKbps(codecName: String?): Int? = when (codecName) {
     "LDAC" -> 990
     "aptX HD" -> 576
     "aptX" -> 352
+    "LC3" -> 256
     "AAC" -> 256
+    "OPUS" -> 256
     "SBC" -> 328
+    "MP3" -> 320
     else -> null
   }
 }

@@ -331,7 +331,7 @@ private fun AudioQualityCard(
   isPlaybackActive: Boolean,
 ) {
   SectionCard(
-    title = "Audio Quality",
+    title = "Audio Quality (Reaching Ears)",
     badge = quality.tier.label,
     badgeHighlighted = quality.tier == AudioQualityTier.HI_RES_LOSSLESS ||
       quality.tier == AudioQualityTier.CD_LOSSLESS,
@@ -341,16 +341,19 @@ private fun AudioQualityCard(
       horizontalArrangement = Arrangement.SpaceBetween,
       verticalAlignment = Alignment.Bottom,
     ) {
-      Column {
+      Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
         Text(
           text = quality.bitrateKbps?.let { "$it kbps" } ?: "—",
           style = MaterialTheme.typography.headlineSmall,
           fontWeight = FontWeight.SemiBold,
         )
         Text(
-          text = if (isPlaybackActive) "Effective bitrate" else "Output baseline",
+          text = quality.bottleneckLabel
+            ?: if (isPlaybackActive) "Effective bitrate reaching ears" else "Output baseline",
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
         )
       }
       quality.encodingLabel?.let {
@@ -358,6 +361,8 @@ private fun AudioQualityCard(
       }
     }
     HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+    quality.sourceBitrateKbps?.let { DetailRow("Source Stream", "$it kbps") }
+    quality.outputBitrateKbps?.let { DetailRow("Output Device Link", "$it kbps") }
     DetailRow("Sample Rate", quality.sampleRateHz?.let { "$it Hz" } ?: "—")
     DetailRow("Bit Depth", quality.bitDepth?.let { "$it-bit" } ?: "—")
     DetailRow("Channels", quality.channelCount?.let { if (it == 2) "Stereo (2)" else "$it" } ?: "—")
@@ -387,11 +392,18 @@ private fun ActiveOutputDeviceCard(device: OutputDeviceInfo?) {
       )
       HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
       DetailRow("Device Type", device.type.label)
+      DetailRow("Output Quality", device.qualityTier.label)
       DetailRow(
         "Streaming Bitrate",
-        device.streamingBitrateKbps?.let { "$it kbps" } ?: "Unavailable",
+        device.streamingBitrateKbps?.let { bitrate ->
+          if (device.isEstimatedBitrate) "$bitrate kbps (est.)" else "$bitrate kbps"
+        } ?: "Unavailable",
       )
       device.bluetoothCodec?.let { DetailRow("Bluetooth Codec", it) }
+      device.activeSampleRateHz?.let { rate ->
+        val depth = device.bitDepth?.let { " • $it-bit" }.orEmpty()
+        DetailRow("Active Output Format", "$rate Hz$depth")
+      }
       DetailRow(
         "Supported Rates",
         device.sampleRatesHz.takeIf { it.isNotEmpty() }?.joinToString { "${it / 1000.0} kHz" }
@@ -432,11 +444,13 @@ private fun ConnectedDevicesCard(devices: List<OutputDeviceInfo>) {
             Text(
               text = buildString {
                 append(device.type.label)
+                device.bluetoothCodec?.let { append(" • $it") }
                 device.streamingBitrateKbps?.let { append(" • $it kbps") }
+                append(" • ${device.qualityTier.label}")
               },
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
-              maxLines = 1,
+              maxLines = 2,
               overflow = TextOverflow.Ellipsis,
             )
           }
