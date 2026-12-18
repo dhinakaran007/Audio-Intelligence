@@ -1,12 +1,16 @@
 package com.audi.ui.main
 
+import com.audi.audio.PlaybackAction
+import com.audi.audio.SongRequestResult
 import com.audi.data.AudioMonitorRepository
 import com.audi.model.AudioIntelligenceSnapshot
 import com.audi.model.AudioSourceType
 import com.audi.model.AudioTrackInfo
 import com.audi.model.OutputDeviceInfo
 import com.audi.model.OutputDeviceType
+import com.audi.model.RecommendationState
 import com.audi.model.TrackPlaybackState
+import com.audi.model.TrackRecommendation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -59,11 +63,24 @@ class MainScreenViewModelTest {
 
     assertEquals(1, repository.refreshCount)
   }
+
+  @Test
+  fun playbackAction_and_requestPlaySong_delegateToRepository() = runTest {
+    val repository = FakeAudioMonitorRepository()
+    val viewModel = MainScreenViewModel(repository)
+
+    viewModel.onPlaybackAction(PlaybackAction.NEXT)
+    viewModel.requestPlaySong("Why This Kolaveri Di", useIntent = false)
+
+    assertEquals(PlaybackAction.NEXT, repository.lastPlaybackAction)
+    assertEquals("Dispatched Why This Kolaveri Di", viewModel.requestStatus.value)
+  }
 }
 
 private class FakeAudioMonitorRepository : AudioMonitorRepository {
   var started = false
   var refreshCount = 0
+  var lastPlaybackAction: PlaybackAction? = null
 
   private val state = MutableStateFlow(
     AudioIntelligenceSnapshot(
@@ -90,7 +107,10 @@ private class FakeAudioMonitorRepository : AudioMonitorRepository {
     ),
   )
 
+  private val recState = MutableStateFlow(RecommendationState())
+
   override val snapshot: Flow<AudioIntelligenceSnapshot> = state
+  override val recommendationState: Flow<RecommendationState> = recState
 
   override fun start() {
     started = true
@@ -103,4 +123,22 @@ private class FakeAudioMonitorRepository : AudioMonitorRepository {
   override fun refresh() {
     refreshCount++
   }
+
+  override fun performPlaybackAction(action: PlaybackAction): Boolean {
+    lastPlaybackAction = action
+    return true
+  }
+
+  override fun requestPlaySong(query: String, useIntent: Boolean): SongRequestResult =
+    SongRequestResult(dispatched = true, message = "Dispatched $query")
+
+  override fun playRecommendation(recommendation: TrackRecommendation) {}
+
+  override fun dismissRecommendation(recommendation: TrackRecommendation) {}
+
+  override fun setAutoDjEnabled(enabled: Boolean) {}
+
+  override fun refreshDiscovery() {}
+
+  override fun clearTasteHistory() {}
 }

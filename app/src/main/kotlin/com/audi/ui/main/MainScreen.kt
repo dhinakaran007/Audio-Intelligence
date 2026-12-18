@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -25,8 +26,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -37,11 +45,16 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -52,6 +65,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation3.runtime.NavKey
 import com.audi.R
+import com.audi.audio.PlaybackAction
 import com.audi.data.DefaultAudioMonitorRepository
 import com.audi.model.AudioIntelligenceSnapshot
 import com.audi.model.AudioQuality
@@ -60,8 +74,15 @@ import com.audi.model.AudioSourceType
 import com.audi.model.AudioTrackInfo
 import com.audi.model.OutputDeviceInfo
 import com.audi.model.OutputDeviceType
+import com.audi.model.RecommendationState
 import com.audi.model.TrackPlaybackState
+import com.audi.model.TrackRecommendation
 import com.audi.ui.theme.ComAudiTheme
+
+enum class AudITab(val label: String, val iconRes: Int) {
+  MONITOR("Monitor", R.drawable.ic_tab_monitor),
+  DISCOVER("Discover", R.drawable.ic_tab_discover),
+}
 
 @Composable
 fun MainScreen(
@@ -90,6 +111,9 @@ fun MainScreen(
   }
 
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+  val recommendationState by viewModel.recommendationState.collectAsStateWithLifecycle()
+  val requestStatus by viewModel.requestStatus.collectAsStateWithLifecycle()
+
   when (val state = uiState) {
     MainScreenUiState.Loading -> {
       Box(
@@ -102,6 +126,8 @@ fun MainScreen(
     is MainScreenUiState.Success -> {
       MainScreen(
         snapshot = state.snapshot,
+        recommendationState = recommendationState,
+        requestStatus = requestStatus,
         onGrantNotificationAccess = {
           context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
         },
@@ -111,6 +137,13 @@ fun MainScreen(
           }
         },
         onRefresh = viewModel::refresh,
+        onPlaybackAction = viewModel::onPlaybackAction,
+        onRequestPlaySong = viewModel::requestPlaySong,
+        onPlayRecommendation = viewModel::playRecommendation,
+        onDismissRecommendation = viewModel::dismissRecommendation,
+        onToggleAutoDj = viewModel::setAutoDjEnabled,
+        onRefreshDiscovery = viewModel::refreshDiscovery,
+        onClearHistory = viewModel::clearTasteHistory,
         modifier = modifier,
       )
     }
@@ -133,109 +166,210 @@ fun MainScreen(
 @Composable
 internal fun MainScreen(
   snapshot: AudioIntelligenceSnapshot,
+  recommendationState: RecommendationState = RecommendationState(),
+  requestStatus: String? = null,
   onGrantNotificationAccess: () -> Unit = {},
   onGrantBluetoothPermission: () -> Unit = {},
   onRefresh: () -> Unit = {},
+  onPlaybackAction: (PlaybackAction) -> Unit = {},
+  onRequestPlaySong: (query: String, useIntent: Boolean) -> Unit = { _, _ -> },
+  onPlayRecommendation: (TrackRecommendation) -> Unit = {},
+  onDismissRecommendation: (TrackRecommendation) -> Unit = {},
+  onToggleAutoDj: (Boolean) -> Unit = {},
+  onRefreshDiscovery: () -> Unit = {},
+  onClearHistory: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
-  Scaffold(
-    modifier = modifier.fillMaxSize(),
-    containerColor = MaterialTheme.colorScheme.surface,
-    topBar = {
-      TopAppBar(
-        title = {
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-          ) {
-            Text(
-              text = stringResource(R.string.app_name),
-              style = MaterialTheme.typography.titleLarge,
-              fontWeight = FontWeight.SemiBold,
-            )
-            StatusChip(
-              label = if (snapshot.isPlaybackActive) "Live" else "Idle",
-              isHighlighted = snapshot.isPlaybackActive,
-            )
-          }
-        },
-        actions = {
-          TextButton(onClick = onRefresh) {
-            Text("Refresh")
-          }
-        },
-        colors = TopAppBarDefaults.topAppBarColors(
+  var selectedTab by rememberSaveable { mutableStateOf(AudITab.MONITOR) }
+
+  BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+    val isWideLayout = maxWidth >= 600.dp
+
+    Row(modifier = Modifier.fillMaxSize()) {
+      if (isWideLayout) {
+        NavigationRail(
+          modifier = Modifier.fillMaxHeight(),
           containerColor = MaterialTheme.colorScheme.surface,
-          titleContentColor = MaterialTheme.colorScheme.onSurface,
-        ),
-      )
-    },
-  ) { innerPadding ->
-    BoxWithConstraints(
-      modifier = Modifier
-        .padding(innerPadding)
-        .fillMaxSize(),
-      contentAlignment = Alignment.TopCenter,
-    ) {
-      val isWideLayout = maxWidth >= 600.dp
-      val needsNotification = !snapshot.hasNotificationListenerAccess
-      val needsBluetooth = !snapshot.hasBluetoothConnectPermission &&
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-
-      Column(
-        modifier = Modifier
-          .widthIn(max = 1040.dp)
-          .fillMaxWidth()
-          .verticalScroll(rememberScrollState())
-          .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-      ) {
-        if (needsNotification || needsBluetooth) {
-          PermissionsBanner(
-            needsNotification = needsNotification,
-            needsBluetooth = needsBluetooth,
-            onGrantNotificationAccess = onGrantNotificationAccess,
-            onGrantBluetoothPermission = onGrantBluetoothPermission,
-          )
+        ) {
+          Spacer(modifier = Modifier.height(12.dp))
+          AudITab.entries.forEach { tab ->
+            NavigationRailItem(
+              selected = selectedTab == tab,
+              onClick = { selectedTab = tab },
+              icon = {
+                Icon(
+                  painter = painterResource(tab.iconRes),
+                  contentDescription = tab.label,
+                )
+              },
+              label = { Text(tab.label) },
+            )
+          }
         }
+      }
 
-        if (isWideLayout) {
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-            verticalAlignment = Alignment.Top,
+      Scaffold(
+        modifier = Modifier.weight(1f).fillMaxHeight(),
+        containerColor = MaterialTheme.colorScheme.surface,
+        topBar = {
+          TopAppBar(
+            title = {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                Text(
+                  text = stringResource(R.string.app_name),
+                  style = MaterialTheme.typography.titleLarge,
+                  fontWeight = FontWeight.SemiBold,
+                )
+                StatusChip(
+                  label = if (snapshot.isPlaybackActive) "Live" else "Idle",
+                  isHighlighted = snapshot.isPlaybackActive,
+                )
+              }
+            },
+            actions = {
+              TextButton(
+                onClick = {
+                  if (selectedTab == AudITab.MONITOR) onRefresh() else onRefreshDiscovery()
+                },
+              ) {
+                Text("Refresh")
+              }
+            },
+            colors = TopAppBarDefaults.topAppBarColors(
+              containerColor = MaterialTheme.colorScheme.surface,
+              titleContentColor = MaterialTheme.colorScheme.onSurface,
+            ),
+          )
+        },
+        bottomBar = {
+          if (!isWideLayout) {
+            NavigationBar {
+              AudITab.entries.forEach { tab ->
+                NavigationBarItem(
+                  selected = selectedTab == tab,
+                  onClick = { selectedTab = tab },
+                  icon = {
+                    Icon(
+                      painter = painterResource(tab.iconRes),
+                      contentDescription = tab.label,
+                    )
+                  },
+                  label = { Text(tab.label) },
+                )
+              }
+            }
+          }
+        },
+      ) { innerPadding ->
+        Box(
+          modifier = Modifier
+            .padding(innerPadding)
+            .fillMaxSize(),
+          contentAlignment = Alignment.TopCenter,
+        ) {
+          val needsNotification = !snapshot.hasNotificationListenerAccess
+          val needsBluetooth = !snapshot.hasBluetoothConnectPermission &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+
+          Column(
+            modifier = Modifier
+              .widthIn(max = 1040.dp)
+              .fillMaxWidth()
+              .verticalScroll(rememberScrollState())
+              .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
           ) {
-            Column(
-              modifier = Modifier.weight(1f),
-              verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-              ActiveTrackCard(track = snapshot.activeTrack)
-              AudioQualityCard(
-                quality = snapshot.audioQuality,
-                isPlaybackActive = snapshot.isPlaybackActive,
+            if (needsNotification || needsBluetooth) {
+              PermissionsBanner(
+                needsNotification = needsNotification,
+                needsBluetooth = needsBluetooth,
+                onGrantNotificationAccess = onGrantNotificationAccess,
+                onGrantBluetoothPermission = onGrantBluetoothPermission,
               )
             }
-            Column(
-              modifier = Modifier.weight(1f),
-              verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-              ActiveOutputDeviceCard(device = snapshot.activeOutputDevice)
-              ConnectedDevicesCard(devices = snapshot.availableOutputDevices)
-            }
-          }
-        } else {
-          ActiveTrackCard(track = snapshot.activeTrack)
-          AudioQualityCard(
-            quality = snapshot.audioQuality,
-            isPlaybackActive = snapshot.isPlaybackActive,
-          )
-          ActiveOutputDeviceCard(device = snapshot.activeOutputDevice)
-          ConnectedDevicesCard(devices = snapshot.availableOutputDevices)
-        }
 
-        Spacer(modifier = Modifier.height(8.dp))
+            when (selectedTab) {
+              AudITab.MONITOR -> MonitorContent(
+                snapshot = snapshot,
+                topSuggestion = recommendationState.topSuggestion,
+                isWideLayout = isWideLayout,
+                onPlaybackAction = onPlaybackAction,
+                onOpenDiscover = { selectedTab = AudITab.DISCOVER },
+              )
+              AudITab.DISCOVER -> DiscoverContent(
+                state = recommendationState,
+                requestStatus = requestStatus,
+                isWideLayout = isWideLayout,
+                onPlayRecommendation = onPlayRecommendation,
+                onDismissRecommendation = onDismissRecommendation,
+                onToggleAutoDj = onToggleAutoDj,
+                onRefreshDiscovery = onRefreshDiscovery,
+                onClearHistory = onClearHistory,
+                onRequestPlaySong = onRequestPlaySong,
+              )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+          }
+        }
       }
     }
+  }
+}
+
+@Composable
+private fun MonitorContent(
+  snapshot: AudioIntelligenceSnapshot,
+  topSuggestion: TrackRecommendation?,
+  isWideLayout: Boolean,
+  onPlaybackAction: (PlaybackAction) -> Unit,
+  onOpenDiscover: () -> Unit,
+) {
+  if (isWideLayout) {
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.spacedBy(16.dp),
+      verticalAlignment = Alignment.Top,
+    ) {
+      Column(
+        modifier = Modifier.weight(1f),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+      ) {
+        ActiveTrackCard(
+          track = snapshot.activeTrack,
+          topSuggestion = topSuggestion,
+          onPlaybackAction = onPlaybackAction,
+          onOpenDiscover = onOpenDiscover,
+        )
+        AudioQualityCard(
+          quality = snapshot.audioQuality,
+          isPlaybackActive = snapshot.isPlaybackActive,
+        )
+      }
+      Column(
+        modifier = Modifier.weight(1f),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+      ) {
+        ActiveOutputDeviceCard(device = snapshot.activeOutputDevice)
+        ConnectedDevicesCard(devices = snapshot.availableOutputDevices)
+      }
+    }
+  } else {
+    ActiveTrackCard(
+      track = snapshot.activeTrack,
+      topSuggestion = topSuggestion,
+      onPlaybackAction = onPlaybackAction,
+      onOpenDiscover = onOpenDiscover,
+    )
+    AudioQualityCard(
+      quality = snapshot.audioQuality,
+      isPlaybackActive = snapshot.isPlaybackActive,
+    )
+    ActiveOutputDeviceCard(device = snapshot.activeOutputDevice)
+    ConnectedDevicesCard(devices = snapshot.availableOutputDevices)
   }
 }
 
@@ -287,7 +421,12 @@ private fun PermissionsBanner(
 }
 
 @Composable
-private fun ActiveTrackCard(track: AudioTrackInfo?) {
+private fun ActiveTrackCard(
+  track: AudioTrackInfo?,
+  topSuggestion: TrackRecommendation?,
+  onPlaybackAction: (PlaybackAction) -> Unit,
+  onOpenDiscover: () -> Unit,
+) {
   SectionCard(
     title = "Now Playing",
     badge = track?.playbackState?.label,
@@ -321,6 +460,44 @@ private fun ActiveTrackCard(track: AudioTrackInfo?) {
         "App Bitrate",
         track.trackBitrateKbps?.let { "$it kbps" } ?: "Estimated from stream/device",
       )
+      Row(
+        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        OutlinedButton(
+          onClick = { onPlaybackAction(PlaybackAction.PREVIOUS) },
+          modifier = Modifier.weight(1f),
+        ) {
+          Text("Prev", maxLines = 1)
+        }
+        FilledTonalButton(
+          onClick = { onPlaybackAction(PlaybackAction.PLAY_PAUSE) },
+          modifier = Modifier.weight(1f),
+        ) {
+          Text(
+            text = if (track.playbackState == TrackPlaybackState.PLAYING) "Pause" else "Play",
+            maxLines = 1,
+          )
+        }
+        OutlinedButton(
+          onClick = { onPlaybackAction(PlaybackAction.NEXT) },
+          modifier = Modifier.weight(1f),
+        ) {
+          Text("Next", maxLines = 1)
+        }
+      }
+      if (topSuggestion != null) {
+        TextButton(
+          onClick = onOpenDiscover,
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Text(
+            text = "Up Next: ${topSuggestion.title} • ${topSuggestion.artist} →",
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+      }
     }
   }
 }
@@ -467,7 +644,7 @@ private fun ConnectedDevicesCard(devices: List<OutputDeviceInfo>) {
 }
 
 @Composable
-private fun SectionCard(
+internal fun SectionCard(
   title: String,
   badge: String? = null,
   badgeHighlighted: Boolean = false,
@@ -502,7 +679,7 @@ private fun SectionCard(
 }
 
 @Composable
-private fun StatusChip(
+internal fun StatusChip(
   label: String,
   isHighlighted: Boolean,
 ) {
@@ -546,7 +723,7 @@ private fun DetailRow(label: String, value: String) {
       text = value,
       modifier = Modifier.weight(1f),
       style = MaterialTheme.typography.bodyMedium,
-      textAlign = androidx.compose.ui.text.style.TextAlign.End,
+      textAlign = TextAlign.End,
       maxLines = 2,
       overflow = TextOverflow.Ellipsis,
     )

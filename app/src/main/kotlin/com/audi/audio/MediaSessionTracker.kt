@@ -1,13 +1,17 @@
 package com.audi.audio
 
+import android.app.SearchManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import com.audi.model.AudioSourceType
 import com.audi.model.AudioTrackInfo
 import com.audi.model.TrackPlaybackState
@@ -15,9 +19,20 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+enum class PlaybackAction {
+  PLAY_PAUSE,
+  NEXT,
+  PREVIOUS,
+}
+
+data class SongRequestResult(
+  val dispatched: Boolean,
+  val message: String,
+)
+
 /**
- * Observes active [MediaController] sessions via [MediaSessionManager] and emits the
- * current [AudioTrackInfo] along with notification listener permission status.
+ * Observes active [MediaController] sessions via [MediaSessionManager], emits the current
+ * [AudioTrackInfo], and provides transport controls and song-search playback requests.
  */
 class MediaSessionTracker(context: Context) {
 
@@ -34,6 +49,7 @@ class MediaSessionTracker(context: Context) {
   val hasNotificationAccess: StateFlow<Boolean> = _hasNotificationAccess.asStateFlow()
 
   private var activeController: MediaController? = null
+  private var cachedControllers: List<MediaController> = emptyList()
   private var isStarted = false
 
   private val controllerCallback = object : MediaController.Callback() {
@@ -70,6 +86,7 @@ class MediaSessionTracker(context: Context) {
     runCatching {
       mediaSessionManager.removeOnActiveSessionsChangedListener(sessionsChangedListener)
     }
+    cachedControllers = emptyList()
     detachActiveController()
   }
 
@@ -78,6 +95,7 @@ class MediaSessionTracker(context: Context) {
     _hasNotificationAccess.value = enabled
 
     if (!enabled) {
+      cachedControllers = emptyList()
       detachActiveController()
       _activeTrack.value = null
       return
@@ -93,12 +111,96 @@ class MediaSessionTracker(context: Context) {
       val controllers = mediaSessionManager.getActiveSessions(listenerComponent)
       handleControllersChanged(controllers)
     }.onFailure {
+      cachedControllers = emptyList()
       detachActiveController()
       _activeTrack.value = null
     }
   }
 
+  fun performPlaybackAction(action: PlaybackAction): Boolean {
+    val controller = activeController ?: return false
+    val controls = controller.transportControls
+    return runCatching {
+      when (action) {
+        PlaybackAction.PLAY_PAUSE -> {
+          val state = controller.playbackState?.state
+          if (state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING) {
+            controls.pause()
+          } else {
+            controls.play()
+          }
+        }
+        PlaybackAction.NEXT -> controls.skipToNext()
+        PlaybackAction.PREVIOUS -> controls.skipToPrevious()
+      }
+      true
+    }.getOrDefault(false)
+  }
+
+  /**
+   * Sends a song playback request to Amazon Music (or the active media session) via
+   * [MediaController.TransportControls.playFromSearch] or [MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH].
+   */
+  fun requestPlaySong(
+    query: String,
+    useIntent: Boolean = false,
+    targetPackage: String = AMAZON_MUSIC_PACKAGE,
+  ): SongRequestResult {
+    val trimmed = query.trim()
+    if (trimmed.isEmpty()) {
+      return SongRequestResult(dispatched = false, message = "Enter a song or artist name first.")
+    }
+
+    if (!useIntent) {
+      val targetController = cachedControllers.firstOrNull { it.packageName == targetPackage }
+        ?: activeController
+      if (targetController != null) {
+        val extras = Bundle().apply {
+          putString(SearchManager.QUERY, trimmed)
+          putString(MediaStore.EXTRA_MEDIA_FOCUS, MediaStore.Audio.Media.ENTRY_CONTENT_TYPE)
+          putString(MediaStore.EXTRA_MEDIA_TITLE, trimmed)
+        }
+        val sent = runCatching {
+          targetController.transportControls.playFromSearch(trimmed, extras)
+          true
+        }.getOrDefault(false)
+        if (sent) {
+          val appLabel = resolveAppName(targetController.packageName)
+          return SongRequestResult(
+            dispatched = true,
+            message = "Sent playFromSearch(\"$trimmed\") to $appLabel session.",
+          )
+        }
+      }
+      return SongRequestResult(
+        dispatched = false,
+        message = "No active $targetPackage session found. Try \"Open & Search\" instead.",
+      )
+    }
+
+    val intent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+      setPackage(targetPackage)
+      putExtra(SearchManager.QUERY, trimmed)
+      putExtra(MediaStore.EXTRA_MEDIA_FOCUS, MediaStore.Audio.Media.ENTRY_CONTENT_TYPE)
+      putExtra(MediaStore.EXTRA_MEDIA_TITLE, trimmed)
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    return runCatching {
+      appContext.startActivity(intent)
+      SongRequestResult(
+        dispatched = true,
+        message = "Launched Amazon Music with MEDIA_PLAY_FROM_SEARCH(\"$trimmed\").",
+      )
+    }.getOrElse { error ->
+      SongRequestResult(
+        dispatched = false,
+        message = "Failed to launch Amazon Music intent: ${error.localizedMessage ?: "Not installed"}",
+      )
+    }
+  }
+
   private fun handleControllersChanged(controllers: List<MediaController>) {
+    cachedControllers = controllers
     val preferred = selectPrimaryController(controllers)
     if (preferred?.sessionToken != activeController?.sessionToken) {
       detachActiveController()
@@ -202,12 +304,14 @@ class MediaSessionTracker(context: Context) {
   }
 
   companion object {
+    const val AMAZON_MUSIC_PACKAGE = "com.amazon.mp3"
+
     private val STREAMING_PACKAGES = setOf(
       "com.spotify.music",
       "com.google.android.apps.youtube.music",
       "com.google.android.youtube",
       "com.apple.android.music",
-      "com.amazon.mp3",
+      AMAZON_MUSIC_PACKAGE,
       "com.aspiro.tidal",
       "deezer.android.app",
       "com.soundcloud.android",

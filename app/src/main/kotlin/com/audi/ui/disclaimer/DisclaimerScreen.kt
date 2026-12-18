@@ -65,9 +65,9 @@ fun DisclaimerScreen(
                     )
 
                     Text(
-                        text = "• No data is sent to any external server.\n" +
-                                "• Nothing is logged or cached locally.\n" +
-                                "• All audio details are processed live on your device only.",
+                        text = "• Your listening patterns (completions & skips) are stored only on your device to rank next-track suggestions.\n" +
+                                "• Artist/track names may be queried against public music catalogs solely to discover similar tracks.\n" +
+                                "• No personal data, account info, or logs are sent to any private server.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
