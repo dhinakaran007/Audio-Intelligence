@@ -25,4 +25,6 @@ data class AudioQuality(
   val outputBitrateKbps: Int? = null,
   val encodingLabel: String? = null,
   val bottleneckLabel: String? = null,
+  val outputSourceLabel: String? = null,
+  val isOutputLiveExact: Boolean = false,
 )

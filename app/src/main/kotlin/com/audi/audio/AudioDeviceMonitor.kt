@@ -12,6 +12,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.hardware.usb.UsbManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
@@ -24,19 +25,26 @@ import android.os.Looper
 import androidx.core.content.ContextCompat
 import com.audi.model.OutputDeviceInfo
 import com.audi.model.OutputDeviceType
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Monitors connected audio output devices, active media playback routing, and Bluetooth A2DP
- * codec/bitrate details via [AudioManager] and [BluetoothA2dp].
+ * Monitors connected audio output devices, active media playback routing, Bluetooth A2DP
+ * codec/bitrate details via [AudioManager] and [BluetoothA2dp], and USB DAC hardware
+ * descriptors / live stream format via [UsbAudioInspector].
  */
 class AudioDeviceMonitor(context: Context) {
 
   private val appContext = context.applicationContext
   private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+  private val usbAudioInspector = UsbAudioInspector(appContext)
   private val mainHandler = Handler(Looper.getMainLooper())
+  private val usbExecutor = Executors.newSingleThreadExecutor()
+  private val usbProbeInFlight = AtomicBoolean(false)
+  private val usbProbePending = AtomicBoolean(false)
 
   private val _outputDevices = MutableStateFlow<List<OutputDeviceInfo>>(emptyList())
   val outputDevices: StateFlow<List<OutputDeviceInfo>> = _outputDevices.asStateFlow()
@@ -50,6 +58,9 @@ class AudioDeviceMonitor(context: Context) {
   private val _hasBluetoothPermission = MutableStateFlow(false)
   val hasBluetoothPermission: StateFlow<Boolean> = _hasBluetoothPermission.asStateFlow()
 
+  private val _needsUsbPermission = MutableStateFlow(false)
+  val needsUsbPermission: StateFlow<Boolean> = _needsUsbPermission.asStateFlow()
+
   private var routedDeviceId: Int? = null
   private var bluetoothA2dpProxy: BluetoothA2dp? = null
   private var cachedBluetoothDeviceName: String? = null
@@ -58,6 +69,7 @@ class AudioDeviceMonitor(context: Context) {
   private var cachedBluetoothSampleRateHz: Int? = null
   private var cachedBluetoothBitDepth: Int? = null
   private var isBluetoothBitrateExact: Boolean = false
+  @Volatile private var cachedUsbDetails: UsbAudioDetails? = null
   private var isStarted = false
 
   private val audioDeviceCallback = object : AudioDeviceCallback() {
@@ -85,6 +97,29 @@ class AudioDeviceMonitor(context: Context) {
       when (intent?.action) {
         BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED,
         BluetoothA2dp.ACTION_PLAYING_STATE_CHANGED -> refresh()
+      }
+    }
+  }
+
+  private val usbReceiver = object : BroadcastReceiver() {
+    override fun onReceive(context: Context?, intent: Intent?) {
+      when (intent?.action) {
+        ACTION_USB_PERMISSION -> {
+          val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+          if (granted) {
+            scheduleUsbProbe()
+          }
+          refreshDevicesSnapshot()
+        }
+        UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+          scheduleUsbProbe()
+          refresh()
+        }
+        UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+          cachedUsbDetails = null
+          _needsUsbPermission.value = false
+          refresh()
+        }
       }
     }
   }
@@ -127,6 +162,17 @@ class AudioDeviceMonitor(context: Context) {
       btFilter,
       ContextCompat.RECEIVER_NOT_EXPORTED,
     )
+    val usbFilter = IntentFilter().apply {
+      addAction(ACTION_USB_PERMISSION)
+      addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+      addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+    }
+    ContextCompat.registerReceiver(
+      appContext,
+      usbReceiver,
+      usbFilter,
+      ContextCompat.RECEIVER_NOT_EXPORTED,
+    )
     bindBluetoothA2dpProxy()
     refresh()
   }
@@ -139,7 +185,20 @@ class AudioDeviceMonitor(context: Context) {
       audioManager.unregisterAudioPlaybackCallback(playbackCallback)
     }
     runCatching { appContext.unregisterReceiver(bluetoothReceiver) }
+    runCatching { appContext.unregisterReceiver(usbReceiver) }
     unbindBluetoothA2dpProxy()
+  }
+
+  fun requestUsbPermission() {
+    val preferredName = _outputDevices.value
+      .firstOrNull { it.type == OutputDeviceType.USB_AUDIO }
+      ?.name
+    val device = usbAudioInspector.findUsbAudioDevice(preferredName) ?: return
+    if (usbAudioInspector.hasPermission(device)) {
+      scheduleUsbProbe()
+    } else {
+      usbAudioInspector.requestPermission(device, ACTION_USB_PERMISSION)
+    }
   }
 
   fun refresh() {
@@ -149,6 +208,7 @@ class AudioDeviceMonitor(context: Context) {
       bindBluetoothA2dpProxy()
     }
     updateBluetoothCodecInfo()
+    scheduleUsbProbe()
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       updateFromPlaybackConfigs(audioManager.activePlaybackConfigurations)
     } else {
@@ -164,10 +224,42 @@ class AudioDeviceMonitor(context: Context) {
     } else {
       configs
     }
-    _isPlaybackActive.value = mediaConfigs.isNotEmpty() || audioManager.isMusicActive
+    val wasActive = _isPlaybackActive.value
+    val isNowActive = mediaConfigs.isNotEmpty() || audioManager.isMusicActive
+    _isPlaybackActive.value = isNowActive
 
     routedDeviceId = resolveRoutedMediaDeviceId(mediaConfigs)
+    if (wasActive != isNowActive) {
+      scheduleUsbProbe()
+    }
     refreshDevicesSnapshot()
+  }
+
+  private fun scheduleUsbProbe() {
+    if (!isStarted) return
+    if (!usbProbeInFlight.compareAndSet(false, true)) {
+      usbProbePending.set(true)
+      return
+    }
+    val preferredName = _outputDevices.value
+      .firstOrNull { it.type == OutputDeviceType.USB_AUDIO }
+      ?.name
+    usbExecutor.execute {
+      try {
+        val details = runCatching { usbAudioInspector.inspect(preferredName) }.getOrNull()
+        mainHandler.post {
+          if (!isStarted) return@post
+          cachedUsbDetails = details
+          _needsUsbPermission.value = details != null && !details.hasPermission
+          refreshDevicesSnapshot()
+        }
+      } finally {
+        usbProbeInFlight.set(false)
+        if (usbProbePending.compareAndSet(true, false) && isStarted) {
+          scheduleUsbProbe()
+        }
+      }
+    }
   }
 
   private fun resolveRoutedMediaDeviceId(mediaConfigs: List<AudioPlaybackConfiguration>): Int? {
@@ -254,18 +346,30 @@ class AudioDeviceMonitor(context: Context) {
       else -> deviceType.label
     }
 
-    val sampleRates = device.sampleRates.sorted()
+    val rawSampleRates = device.sampleRates.sorted()
     val channelCounts = device.channelCounts.sorted()
     val encodingLabels = device.encodings.map(::mapEncodingName).distinct()
     val hardwareMaxBitDepth = inferHardwareBitDepth(device.encodings)
-    val hardwareMaxSampleRate = sampleRates.maxOrNull()
     val channels = channelCounts.maxOrNull()?.coerceAtMost(2) ?: 2
+
+    val usbDetails = if (deviceType == OutputDeviceType.USB_AUDIO) cachedUsbDetails else null
+    val sampleRates = if (deviceType == OutputDeviceType.USB_AUDIO &&
+      !usbDetails?.supportedSampleRatesHz.isNullOrEmpty()
+    ) {
+      usbDetails!!.supportedSampleRatesHz
+    } else {
+      rawSampleRates
+    }
+    val hardwareMaxSampleRate = sampleRates.maxOrNull()
 
     val btCodec: String?
     val activeSampleRate: Int
     val activeBitDepth: Int
+    val activeChannels: Int
     val streamingBitrate: Int
     val isEstimated: Boolean
+    val isLiveExact: Boolean
+    val bitrateSourceLabel: String
 
     if (deviceType == OutputDeviceType.BLUETOOTH) {
       btCodec = cachedBluetoothCodecName ?: inferBluetoothCodecFromDevice(device)
@@ -274,18 +378,61 @@ class AudioDeviceMonitor(context: Context) {
         ?: hardwareMaxSampleRate
         ?: 44_100
       activeBitDepth = cachedBluetoothBitDepth ?: 16
+      activeChannels = channels
       streamingBitrate = cachedBluetoothBitrateKbps ?: estimateBluetoothBitrateKbps(btCodec) ?: 328
       isEstimated = !isBluetoothBitrateExact
+      isLiveExact = isBluetoothBitrateExact
+      bitrateSourceLabel = if (isBluetoothBitrateExact) "LDAC (live)" else "Codec estimate"
     } else if (deviceType == OutputDeviceType.USB_AUDIO) {
       btCodec = null
-      activeSampleRate = hardwareMaxSampleRate ?: 48_000
-      activeBitDepth = hardwareMaxBitDepth
+      val usbChannels = usbDetails?.activeChannels?.takeIf { it > 0 } ?: channels
+      val usbMaxBitDepth = usbDetails?.maxBitDepth ?: hardwareMaxBitDepth
+      val mixerSampleRate = readOutputMixerSampleRateHz()
+      val hasBrokenPolicyRates = rawSampleRates.isEmpty() || rawSampleRates.all { it <= 16_000 }
+
+      when {
+        usbDetails?.liveSampleRateHz != null && usbDetails.activeBitDepth != null -> {
+          activeSampleRate = usbDetails.liveSampleRateHz
+          activeBitDepth = usbDetails.activeBitDepth
+          activeChannels = usbChannels
+          isEstimated = false
+          isLiveExact = true
+          bitrateSourceLabel = "USB hardware (live)"
+        }
+
+        usbDetails?.liveSampleRateHz != null -> {
+          activeSampleRate = usbDetails.liveSampleRateHz
+          activeBitDepth = usbMaxBitDepth
+          activeChannels = channels
+          isEstimated = true
+          isLiveExact = false
+          bitrateSourceLabel = if (usbDetails.isStreamingActive == false) {
+            "USB DAC idle (clock)"
+          } else {
+            "USB clock rate (est.)"
+          }
+        }
+
+        else -> {
+          activeSampleRate = mixerSampleRate
+            ?: if (hasBrokenPolicyRates) 48_000 else (hardwareMaxSampleRate ?: 48_000)
+          activeBitDepth = usbMaxBitDepth
+          activeChannels = channels
+          isEstimated = true
+          isLiveExact = false
+          bitrateSourceLabel = if (mixerSampleRate != null) {
+            "Android mixer (est.)"
+          } else {
+            "HAL capability (est.)"
+          }
+        }
+      }
+
       streamingBitrate = AudioQualityCalculator.estimatePcmBitrateKbps(
         sampleRateHz = activeSampleRate,
         bitDepth = activeBitDepth,
-        channelCount = channels,
+        channelCount = activeChannels,
       )
-      isEstimated = false
     } else {
       // Built-in speaker & 3.5mm wired headphones run through Android's standard 48 kHz / 16-bit mixer
       btCodec = null
@@ -295,12 +442,15 @@ class AudioDeviceMonitor(context: Context) {
         else -> hardwareMaxSampleRate ?: 48_000
       }
       activeBitDepth = 16
+      activeChannels = channels
       streamingBitrate = AudioQualityCalculator.estimatePcmBitrateKbps(
         sampleRateHz = activeSampleRate,
         bitDepth = activeBitDepth,
-        channelCount = channels,
+        channelCount = activeChannels,
       )
       isEstimated = false
+      isLiveExact = false
+      bitrateSourceLabel = "Android mixer"
     }
 
     val qualityTier = AudioQualityCalculator.classifyTierByBitrate(streamingBitrate)
@@ -311,7 +461,8 @@ class AudioDeviceMonitor(context: Context) {
       type = deviceType,
       isActive = isActive,
       sampleRatesHz = sampleRates,
-      channelCounts = channelCounts,
+      channelCounts = listOf(activeChannels).takeIf { deviceType == OutputDeviceType.USB_AUDIO && isLiveExact }
+        ?: channelCounts,
       encodings = encodingLabels,
       maxSampleRateHz = hardwareMaxSampleRate,
       activeSampleRateHz = activeSampleRate,
@@ -320,7 +471,19 @@ class AudioDeviceMonitor(context: Context) {
       qualityTier = qualityTier,
       bluetoothCodec = btCodec,
       isEstimatedBitrate = isEstimated,
+      bitrateSourceLabel = bitrateSourceLabel,
+      isBitrateLiveExact = isLiveExact,
+      supportedBitDepths = usbDetails?.supportedBitDepths.orEmpty(),
+      usbProtocolLabel = usbDetails?.protocolLabel,
+      isUsbStreamingActive = usbDetails?.isStreamingActive,
+      needsUsbPermission = usbDetails != null && !usbDetails.hasPermission,
     )
+  }
+
+  private fun readOutputMixerSampleRateHz(): Int? {
+    return audioManager.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)
+      ?.toIntOrNull()
+      ?.takeIf { it >= 8_000 }
   }
 
   private fun inferBluetoothCodecFromDevice(device: AudioDeviceInfo): String {
@@ -531,5 +694,9 @@ class AudioDeviceMonitor(context: Context) {
     "SBC" -> 328
     "MP3" -> 320
     else -> null
+  }
+
+  companion object {
+    private const val ACTION_USB_PERMISSION = "com.audi.USB_PERMISSION"
   }
 }

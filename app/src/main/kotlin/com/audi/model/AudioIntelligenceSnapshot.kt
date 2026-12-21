@@ -11,4 +11,5 @@ data class AudioIntelligenceSnapshot(
   val isPlaybackActive: Boolean = false,
   val hasNotificationListenerAccess: Boolean = false,
   val hasBluetoothConnectPermission: Boolean = false,
+  val needsUsbPermission: Boolean = false,
 )

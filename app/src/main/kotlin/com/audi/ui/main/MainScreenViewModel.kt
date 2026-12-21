@@ -48,6 +48,10 @@ class MainScreenViewModel(
     audioMonitorRepository.refresh()
   }
 
+  fun requestUsbPermission() {
+    audioMonitorRepository.requestUsbPermission()
+  }
+
   fun onPlaybackAction(action: PlaybackAction) {
     val handled = audioMonitorRepository.performPlaybackAction(action)
     if (!handled) {

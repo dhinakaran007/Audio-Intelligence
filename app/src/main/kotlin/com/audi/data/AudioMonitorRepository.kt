@@ -27,6 +27,8 @@ interface AudioMonitorRepository {
 
   fun refresh()
 
+  fun requestUsbPermission()
+
   fun performPlaybackAction(action: PlaybackAction): Boolean
 
   fun requestPlaySong(query: String, useIntent: Boolean = false): SongRequestResult
@@ -55,6 +57,7 @@ class DefaultAudioMonitorRepository(context: Context) : AudioMonitorRepository {
     audioDeviceMonitor.isPlaybackActive,
     mediaSessionTracker.hasNotificationAccess,
     audioDeviceMonitor.hasBluetoothPermission,
+    audioDeviceMonitor.needsUsbPermission,
   ) { values ->
     @Suppress("UNCHECKED_CAST")
     val track = values[0] as com.audi.model.AudioTrackInfo?
@@ -64,6 +67,7 @@ class DefaultAudioMonitorRepository(context: Context) : AudioMonitorRepository {
     val isPlaying = values[3] as Boolean
     val hasNotifAccess = values[4] as Boolean
     val hasBtPermission = values[5] as Boolean
+    val needsUsbPermission = values[6] as Boolean
 
     AudioIntelligenceSnapshot(
       activeTrack = track,
@@ -73,6 +77,7 @@ class DefaultAudioMonitorRepository(context: Context) : AudioMonitorRepository {
       isPlaybackActive = isPlaying,
       hasNotificationListenerAccess = hasNotifAccess,
       hasBluetoothConnectPermission = hasBtPermission,
+      needsUsbPermission = needsUsbPermission,
     )
   }
 
@@ -93,6 +98,10 @@ class DefaultAudioMonitorRepository(context: Context) : AudioMonitorRepository {
   override fun refresh() {
     mediaSessionTracker.refresh()
     audioDeviceMonitor.refresh()
+  }
+
+  override fun requestUsbPermission() {
+    audioDeviceMonitor.requestUsbPermission()
   }
 
   override fun performPlaybackAction(action: PlaybackAction): Boolean =

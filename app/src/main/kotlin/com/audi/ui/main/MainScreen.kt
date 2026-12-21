@@ -136,6 +136,7 @@ fun MainScreen(
             bluetoothPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
           }
         },
+        onGrantUsbPermission = viewModel::requestUsbPermission,
         onRefresh = viewModel::refresh,
         onPlaybackAction = viewModel::onPlaybackAction,
         onRequestPlaySong = viewModel::requestPlaySong,
@@ -170,6 +171,7 @@ internal fun MainScreen(
   requestStatus: String? = null,
   onGrantNotificationAccess: () -> Unit = {},
   onGrantBluetoothPermission: () -> Unit = {},
+  onGrantUsbPermission: () -> Unit = {},
   onRefresh: () -> Unit = {},
   onPlaybackAction: (PlaybackAction) -> Unit = {},
   onRequestPlaySong: (query: String, useIntent: Boolean) -> Unit = { _, _ -> },
@@ -273,6 +275,7 @@ internal fun MainScreen(
           val needsNotification = !snapshot.hasNotificationListenerAccess
           val needsBluetooth = !snapshot.hasBluetoothConnectPermission &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+          val needsUsb = snapshot.needsUsbPermission
 
           Column(
             modifier = Modifier
@@ -282,12 +285,14 @@ internal fun MainScreen(
               .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
           ) {
-            if (needsNotification || needsBluetooth) {
+            if (needsNotification || needsBluetooth || needsUsb) {
               PermissionsBanner(
                 needsNotification = needsNotification,
                 needsBluetooth = needsBluetooth,
+                needsUsb = needsUsb,
                 onGrantNotificationAccess = onGrantNotificationAccess,
                 onGrantBluetoothPermission = onGrantBluetoothPermission,
+                onGrantUsbPermission = onGrantUsbPermission,
               )
             }
 
@@ -298,6 +303,7 @@ internal fun MainScreen(
                 isWideLayout = isWideLayout,
                 onPlaybackAction = onPlaybackAction,
                 onOpenDiscover = { selectedTab = AudITab.DISCOVER },
+                onGrantUsbPermission = onGrantUsbPermission,
               )
               AudITab.DISCOVER -> DiscoverContent(
                 state = recommendationState,
@@ -327,6 +333,7 @@ private fun MonitorContent(
   isWideLayout: Boolean,
   onPlaybackAction: (PlaybackAction) -> Unit,
   onOpenDiscover: () -> Unit,
+  onGrantUsbPermission: () -> Unit,
 ) {
   if (isWideLayout) {
     Row(
@@ -353,7 +360,10 @@ private fun MonitorContent(
         modifier = Modifier.weight(1f),
         verticalArrangement = Arrangement.spacedBy(16.dp),
       ) {
-        ActiveOutputDeviceCard(device = snapshot.activeOutputDevice)
+        ActiveOutputDeviceCard(
+          device = snapshot.activeOutputDevice,
+          onGrantUsbPermission = onGrantUsbPermission,
+        )
         ConnectedDevicesCard(devices = snapshot.availableOutputDevices)
       }
     }
@@ -368,7 +378,10 @@ private fun MonitorContent(
       quality = snapshot.audioQuality,
       isPlaybackActive = snapshot.isPlaybackActive,
     )
-    ActiveOutputDeviceCard(device = snapshot.activeOutputDevice)
+    ActiveOutputDeviceCard(
+      device = snapshot.activeOutputDevice,
+      onGrantUsbPermission = onGrantUsbPermission,
+    )
     ConnectedDevicesCard(devices = snapshot.availableOutputDevices)
   }
 }
@@ -378,8 +391,10 @@ private fun MonitorContent(
 private fun PermissionsBanner(
   needsNotification: Boolean,
   needsBluetooth: Boolean,
+  needsUsb: Boolean,
   onGrantNotificationAccess: () -> Unit,
   onGrantBluetoothPermission: () -> Unit,
+  onGrantUsbPermission: () -> Unit,
 ) {
   Surface(
     modifier = Modifier.fillMaxWidth(),
@@ -397,7 +412,7 @@ private fun PermissionsBanner(
         color = MaterialTheme.colorScheme.onSecondaryContainer,
       )
       Text(
-        text = "Grant access to read active track metadata and Bluetooth codec details.",
+        text = "Grant access to read active track metadata, Bluetooth codec details, and live USB DAC rates.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSecondaryContainer,
       )
@@ -413,6 +428,11 @@ private fun PermissionsBanner(
         if (needsBluetooth) {
           Button(onClick = onGrantBluetoothPermission) {
             Text("Allow Bluetooth")
+          }
+        }
+        if (needsUsb) {
+          Button(onClick = onGrantUsbPermission) {
+            Text("Inspect USB DAC")
           }
         }
       }
@@ -539,7 +559,10 @@ private fun AudioQualityCard(
     }
     HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
     quality.sourceBitrateKbps?.let { DetailRow("Source Stream", "$it kbps") }
-    quality.outputBitrateKbps?.let { DetailRow("Output Device Link", "$it kbps") }
+    quality.outputBitrateKbps?.let { bitrate ->
+      val sourceSuffix = quality.outputSourceLabel?.let { " ($it)" }.orEmpty()
+      DetailRow("Output Device Link", "$bitrate kbps$sourceSuffix")
+    }
     DetailRow("Sample Rate", quality.sampleRateHz?.let { "$it Hz" } ?: "—")
     DetailRow("Bit Depth", quality.bitDepth?.let { "$it-bit" } ?: "—")
     DetailRow("Channels", quality.channelCount?.let { if (it == 2) "Stereo (2)" else "$it" } ?: "—")
@@ -547,7 +570,10 @@ private fun AudioQualityCard(
 }
 
 @Composable
-private fun ActiveOutputDeviceCard(device: OutputDeviceInfo?) {
+private fun ActiveOutputDeviceCard(
+  device: OutputDeviceInfo?,
+  onGrantUsbPermission: () -> Unit = {},
+) {
   SectionCard(
     title = "Output Device",
     badge = device?.type?.label,
@@ -569,11 +595,17 @@ private fun ActiveOutputDeviceCard(device: OutputDeviceInfo?) {
       )
       HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
       DetailRow("Device Type", device.type.label)
+      device.usbProtocolLabel?.let { DetailRow("USB Protocol", it) }
+      device.isUsbStreamingActive?.let { active ->
+        DetailRow("USB Stream State", if (active) "Streaming" else "Idle")
+      }
       DetailRow("Output Quality", device.qualityTier.label)
       DetailRow(
         "Streaming Bitrate",
         device.streamingBitrateKbps?.let { bitrate ->
-          if (device.isEstimatedBitrate) "$bitrate kbps (est.)" else "$bitrate kbps"
+          val suffix = device.bitrateSourceLabel?.let { " ($it)" }
+            ?: if (device.isEstimatedBitrate) " (est.)" else ""
+          "$bitrate kbps$suffix"
         } ?: "Unavailable",
       )
       device.bluetoothCodec?.let { DetailRow("Bluetooth Codec", it) }
@@ -581,15 +613,36 @@ private fun ActiveOutputDeviceCard(device: OutputDeviceInfo?) {
         val depth = device.bitDepth?.let { " • $it-bit" }.orEmpty()
         DetailRow("Active Output Format", "$rate Hz$depth")
       }
+      if (device.type == OutputDeviceType.USB_AUDIO &&
+        device.maxSampleRateHz != null &&
+        device.maxSampleRateHz != device.activeSampleRateHz
+      ) {
+        val maxDepth = device.supportedBitDepths.maxOrNull()?.let { " • $it-bit" }.orEmpty()
+        DetailRow("Max DAC Format", "${device.maxSampleRateHz} Hz$maxDepth")
+      }
       DetailRow(
         "Supported Rates",
         device.sampleRatesHz.takeIf { it.isNotEmpty() }?.joinToString { "${it / 1000.0} kHz" }
           ?: "System default",
       )
+      if (device.supportedBitDepths.isNotEmpty()) {
+        DetailRow(
+          "Supported Bit Depths",
+          device.supportedBitDepths.joinToString { "$it-bit" },
+        )
+      }
       DetailRow(
         "Encodings",
         device.encodings.takeIf { it.isNotEmpty() }?.joinToString() ?: "System default",
       )
+      if (device.needsUsbPermission) {
+        TextButton(
+          onClick = onGrantUsbPermission,
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Text("Grant USB access for exact live rate & DAC specs")
+        }
+      }
     }
   }
 }
@@ -724,7 +777,7 @@ private fun DetailRow(label: String, value: String) {
       modifier = Modifier.weight(1f),
       style = MaterialTheme.typography.bodyMedium,
       textAlign = TextAlign.End,
-      maxLines = 2,
+      maxLines = 3,
       overflow = TextOverflow.Ellipsis,
     )
   }

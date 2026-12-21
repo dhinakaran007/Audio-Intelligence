@@ -124,6 +124,8 @@ private class FakeAudioMonitorRepository : AudioMonitorRepository {
     refreshCount++
   }
 
+  override fun requestUsbPermission() {}
+
   override fun performPlaybackAction(action: PlaybackAction): Boolean {
     lastPlaybackAction = action
     return true

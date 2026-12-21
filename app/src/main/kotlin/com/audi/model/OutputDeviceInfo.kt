@@ -29,4 +29,10 @@ data class OutputDeviceInfo(
   val qualityTier: AudioQualityTier = AudioQualityTier.UNKNOWN,
   val bluetoothCodec: String? = null,
   val isEstimatedBitrate: Boolean = true,
+  val bitrateSourceLabel: String? = null,
+  val isBitrateLiveExact: Boolean = false,
+  val supportedBitDepths: List<Int> = emptyList(),
+  val usbProtocolLabel: String? = null,
+  val isUsbStreamingActive: Boolean? = null,
+  val needsUsbPermission: Boolean = false,
 )

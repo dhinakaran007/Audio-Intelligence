@@ -92,6 +92,8 @@ object AudioQualityCalculator {
       outputBitrateKbps = outputBitrateKbps,
       encodingLabel = encodingLabel,
       bottleneckLabel = bottleneckLabel,
+      outputSourceLabel = outputDevice?.bitrateSourceLabel,
+      isOutputLiveExact = outputDevice?.isBitrateLiveExact == true,
     )
   }
 
